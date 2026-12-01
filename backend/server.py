@@ -1,5 +1,5 @@
 # FORCAR_NOVA_LEITURA
-from fastapi import FastAPI, APIRouter, HTTPException, Depends
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Query
 from fastapi.security import OAuth2PasswordRequestForm
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -9,7 +9,7 @@ from starlette.responses import JSONResponse
 import os
 import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict, EmailStr
+from pydantic import BaseModel, Field, ConfigDict, EmailStr, model_validator
 from typing import List, Optional, Dict
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -30,6 +30,8 @@ client = AsyncMongoClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 configure_auth(db)
 from backend.customer_access import create_customer_router, find_email_user, ensure_account_access
+from backend.investments import InvestmentLink, InvestmentService, BOXES, CATEGORY_KEYS, box_for, cents, create_investment_router
+investments = InvestmentService(db)
 
 # Create the main app without a prefix
 app = FastAPI(
@@ -70,9 +72,13 @@ DEFAULT_CATEGORIES = [
     {"name": "Lazer", "ideal_percentage": 10, "description": "Entretenimento, viagens"}
 ]
 
+for i, category in enumerate(DEFAULT_CATEGORIES):
+    category['key'] = CATEGORY_KEYS[i]
+
 # ==================== MODELS ====================
 
 class Category(BaseModel):
+    key: str = ""
     name: str
     ideal_percentage: float
     description: str = ""
@@ -104,6 +110,7 @@ class UserSettingsUpdate(BaseModel):
     categories: Optional[List[Category]] = None
 
 class Transaction(BaseModel):
+    category_key: Optional[str] = None
     model_config = ConfigDict(extra="ignore")
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     user_id: str
@@ -112,23 +119,33 @@ class Transaction(BaseModel):
     description: str
     category: str
     amount: float
+    investment: Optional[InvestmentLink] = None
     month: int
     year: int
     notes: Optional[str] = ""
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class TransactionCreate(BaseModel):
+    request_id: Optional[str] = Field(default=None, min_length=8, max_length=80)
     date: datetime
     description: str
     category: str
     amount: float
+    investment: Optional[InvestmentLink] = None
     notes: Optional[str] = ""
 
 class TransactionUpdate(BaseModel):
+    @model_validator(mode='before')
+    @classmethod
+    def required_values(cls, values):
+        if any(k in values and values[k] is None for k in ('date','description','category','amount')):
+            raise ValueError('Os campos do lançamento não podem ser nulos.')
+        return values
     date: Optional[datetime] = None
     description: Optional[str] = None
     category: Optional[str] = None
     amount: Optional[float] = None
+    investment: Optional[InvestmentLink] = None
     notes: Optional[str] = None
 
 class Goal(BaseModel):
@@ -170,6 +187,8 @@ class DashboardData(BaseModel):
     extra_income: float
     total_income: float
     total_expenses: float
+    total_allocations: float = 0
+    withdrawal_spending: float = 0
     balance: float
     categories_summary: List[CategorySummary]
     month: int
@@ -191,11 +210,11 @@ def calculate_status(execution_percentage: float) -> str:
     else:
         return "critical"  # Vermelho - gastou mais que o ideal
 
-async def get_or_create_settings(user_id: str, company_id: str, month: int, year: int) -> UserSettings:
+async def get_or_create_settings(user_id: str, company_id: str, month: int, year: int, session=None) -> UserSettings:
     """Get existing settings for specific month or create default ones"""
     settings_doc = await db.user_settings.find_one(
         {"user_id": user_id, "company_id": company_id, "month": month, "year": year}, 
-        {"_id": 0}
+        {"_id": 0}, session=session
     )
     
     if settings_doc:
@@ -203,6 +222,10 @@ async def get_or_create_settings(user_id: str, company_id: str, month: int, year
             settings_doc['created_at'] = datetime.fromisoformat(settings_doc['created_at'])
         if isinstance(settings_doc.get('updated_at'), str):
             settings_doc['updated_at'] = datetime.fromisoformat(settings_doc['updated_at'])
+        for i, category in enumerate(settings_doc.get('categories', [])):
+            if i < len(CATEGORY_KEYS):
+                category.setdefault('key', CATEGORY_KEYS[i])
+                if not category['key']: category['key'] = CATEGORY_KEYS[i]
         return UserSettings(**settings_doc)
     
     # Create default settings for this month
@@ -218,7 +241,7 @@ async def get_or_create_settings(user_id: str, company_id: str, month: int, year
     doc = default_settings.model_dump()
     doc['created_at'] = doc['created_at'].isoformat()
     doc['updated_at'] = doc['updated_at'].isoformat()
-    await db.user_settings.insert_one(doc)
+    await db.user_settings.insert_one(doc, session=session)
     return default_settings
 
 # ==================== AUTHENTICATION ROUTES ====================
@@ -286,8 +309,8 @@ async def root():
 # Settings Routes
 @api_router.get("/settings", response_model=UserSettings)
 async def get_settings(
-    month: Optional[int] = None,
-    year: Optional[int] = None,
+    month: Optional[int] = Query(default=None, ge=1, le=12),
+    year: Optional[int] = Query(default=None, ge=1900, le=2100),
     current_user: TokenData = Depends(get_current_user)
 ):
     now = datetime.now()
@@ -298,8 +321,8 @@ async def get_settings(
 @api_router.put("/settings", response_model=UserSettings)
 async def update_settings(
     input: UserSettingsUpdate,
-    month: Optional[int] = None,
-    year: Optional[int] = None,
+    month: Optional[int] = Query(default=None, ge=1, le=12),
+    year: Optional[int] = Query(default=None, ge=1900, le=2100),
     current_user: TokenData = Depends(get_current_user)
 ):
     now = datetime.now()
@@ -313,6 +336,13 @@ async def update_settings(
     if input.extra_income is not None:
         settings.extra_income = input.extra_income
     if input.categories is not None:
+        if len(input.categories) != len(settings.categories):
+            raise HTTPException(422, 'Mantenha as seis caixas do método.')
+        for i, category in enumerate(input.categories):
+            expected = settings.categories[i].key
+            if category.key and category.key != expected:
+                raise HTTPException(422, 'A identificação da caixa não pode ser alterada.')
+            category.key = expected
         settings.categories = input.categories
     
     # Recalcular total_income
@@ -334,8 +364,8 @@ async def update_settings(
 # Transaction Routes
 @api_router.get("/transactions", response_model=List[Transaction])
 async def get_transactions(
-    month: Optional[int] = None,
-    year: Optional[int] = None,
+    month: Optional[int] = Query(default=None, ge=1, le=12),
+    year: Optional[int] = Query(default=None, ge=1900, le=2100),
     category: Optional[str] = None,
     current_user: TokenData = Depends(get_current_user)
 ):
@@ -348,7 +378,7 @@ async def get_transactions(
     if category is not None:
         query["category"] = category
     
-    transactions = await db.transactions.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
+    transactions = await db.transactions.find(query, {"_id": 0}).sort("date", -1).to_list(None)
     
     for trans in transactions:
         if isinstance(trans.get('date'), str):
@@ -371,6 +401,7 @@ async def create_transaction(
         category=input.category,
         amount=input.amount,
         notes=input.notes,
+        investment=input.investment,
         month=input.date.month,
         year=input.date.year
     )
@@ -379,8 +410,24 @@ async def create_transaction(
     doc['date'] = doc['date'].isoformat()
     doc['created_at'] = doc['created_at'].isoformat()
     
-    await db.transactions.insert_one(doc)
-    return transaction
+    async def write(session):
+        settings = await get_or_create_settings(current_user.user_id, current_user.company_id, transaction.month, transaction.year, session=session)
+        transaction.category_key = next((c.key for c in settings.categories if c.name == transaction.category), None)
+        doc['category_key'] = transaction.category_key
+        if input.request_id:
+            from hashlib import sha256
+            doc['id'] = sha256((current_user.company_id + ':' + current_user.user_id + ':' + input.request_id).encode()).hexdigest()
+            transaction.id = doc['id']
+            existing = await db.transactions.find_one({'id': doc['id'], 'user_id': current_user.user_id, 'company_id': current_user.company_id}, session=session)
+            if existing:
+                if any(existing.get(k)!=doc.get(k) for k in ('date','description','category','amount','notes','investment')):
+                    raise HTTPException(409, 'Solicitação já utilizada com outros valores.')
+                return Transaction(**existing)
+        await investments.validate_transaction(current_user, doc, session=session)
+        await db.transactions.insert_one({**doc, '_id': doc['id']}, session=session)
+        await investments.validate_box_cash(current_user, session)
+        return transaction
+    return await investments.atomic(current_user, write)
 
 @api_router.put("/transactions/{transaction_id}", response_model=Transaction)
 async def update_transaction(
@@ -388,59 +435,38 @@ async def update_transaction(
     input: TransactionUpdate,
     current_user: TokenData = Depends(get_current_user)
 ):
-    existing_doc = await db.transactions.find_one({
-        "id": transaction_id,
-        "user_id": current_user.user_id,
-        "company_id": current_user.company_id
-    }, {"_id": 0})
-    
-    if not existing_doc:
-        raise HTTPException(status_code=404, detail="Transação não encontrada")
-    
-    if isinstance(existing_doc.get('date'), str):
-        existing_doc['date'] = datetime.fromisoformat(existing_doc['date'])
-    if isinstance(existing_doc.get('created_at'), str):
-        existing_doc['created_at'] = datetime.fromisoformat(existing_doc['created_at'])
-    
-    transaction = Transaction(**existing_doc)
-    
-    if input.date is not None:
-        transaction.date = input.date
-        transaction.month = input.date.month
-        transaction.year = input.date.year
-    if input.description is not None:
-        transaction.description = input.description
-    if input.category is not None:
-        transaction.category = input.category
-    if input.amount is not None:
-        transaction.amount = input.amount
-    if input.notes is not None:
-        transaction.notes = input.notes
-    
-    doc = transaction.model_dump()
-    doc['date'] = doc['date'].isoformat()
-    doc['created_at'] = doc['created_at'].isoformat()
-    
-    await db.transactions.update_one(
-        {"id": transaction_id, "company_id": current_user.company_id},
-        {"$set": doc}
-    )
-    
-    return transaction
+    async def write(session):
+        query = {"id": transaction_id, "user_id": current_user.user_id, "company_id": current_user.company_id}
+        existing = await db.transactions.find_one(query, {"_id": 0}, session=session)
+        if not existing:
+            raise HTTPException(404, "Transação não encontrada")
+        updated = Transaction(**{**existing, **input.model_dump(exclude_unset=True)})
+        updated.month, updated.year = updated.date.month, updated.date.year
+        if input.category is not None:
+            settings = await get_or_create_settings(current_user.user_id, current_user.company_id, updated.month, updated.year, session=session)
+            updated.category_key = next((c.key for c in settings.categories if c.name == updated.category), None)
+        doc = updated.model_dump(mode='json')
+        await investments.validate_transaction(current_user, doc, previous=existing, session=session)
+        await db.transactions.update_one(query, {"$set": doc}, session=session)
+        await investments.validate_box_cash(current_user, session)
+        return updated
+    return await investments.atomic(current_user, write)
 
 @api_router.delete("/transactions/{transaction_id}")
 async def delete_transaction(
     transaction_id: str,
     current_user: TokenData = Depends(get_current_user)
 ):
-    result = await db.transactions.delete_one({
-        "id": transaction_id,
-        "user_id": current_user.user_id,
-        "company_id": current_user.company_id
-    })
-    if result.deleted_count == 0:
-        raise HTTPException(status_code=404, detail="Transação não encontrada")
-    return {"message": "Transação excluída com sucesso"}
+    async def write(session):
+        query = {"id": transaction_id, "user_id": current_user.user_id, "company_id": current_user.company_id}
+        existing = await db.transactions.find_one(query, session=session)
+        if not existing:
+            raise HTTPException(404, "Transação não encontrada")
+        await investments.validate_transaction(current_user, existing, session=session, remove=True)
+        await db.transactions.delete_one(query, session=session)
+        await investments.validate_box_cash(current_user, session)
+        return {"message": "Transação excluída com sucesso"}
+    return await investments.atomic(current_user, write)
 
 # Goal Routes
 @api_router.get("/goals", response_model=List[Goal])
@@ -542,8 +568,8 @@ async def delete_goal(
 # Dashboard Route
 @api_router.get("/dashboard", response_model=DashboardData)
 async def get_dashboard(
-    month: Optional[int] = None,
-    year: Optional[int] = None,
+    month: Optional[int] = Query(default=None, ge=1, le=12),
+    year: Optional[int] = Query(default=None, ge=1900, le=2100),
     current_user: TokenData = Depends(get_current_user)
 ):
     now = datetime.now()
@@ -557,18 +583,24 @@ async def get_dashboard(
         "company_id": current_user.company_id,
         "month": target_month,
         "year": target_year
-    }, {"_id": 0}).to_list(1000)
+    }, {"_id": 0}).to_list(None)
     
     category_totals = defaultdict(float)
-    total_expenses = 0.0
+    total_expenses_cents = 0
+    total_allocations_cents = 0
     
     for trans in transactions:
-        category_totals[trans['category']] += trans['amount']
-        total_expenses += trans['amount']
+        value = cents(trans['amount'])
+        key = trans.get('category_key') or next((c.key for c in settings.categories if c.name==trans['category']), trans['category'])
+        category_totals[key] += value
+        if box_for(trans) or key in ('financial_freedom', 'long_term'):
+            total_allocations_cents += value
+        else:
+            total_expenses_cents += value
     
     categories_summary = []
     for cat in settings.categories:
-        actual_amount = category_totals.get(cat.name, 0.0)
+        actual_amount = category_totals.get(cat.key, 0) / 100
         ideal_amount = settings.total_income * (cat.ideal_percentage / 100)
         actual_percentage = (actual_amount / settings.total_income * 100) if settings.total_income > 0 else 0
         
@@ -590,13 +622,23 @@ async def get_dashboard(
             status=status
         ))
     
-    balance = settings.total_income - total_expenses
+    withdrawals = await db.investment_movements.find({
+        "user_id": current_user.user_id, "company_id": current_user.company_id,
+        "destination": "expense", "date": {"$gte": f"{target_year:04d}-{target_month:02d}-01", "$lt": f"{target_year+1:04d}-01-01" if target_month==12 else f"{target_year:04d}-{target_month+1:02d}-01"}
+    }).to_list(None)
+    withdrawal_spending = sum(w['amount_cents'] for w in withdrawals) / 100
+    total_expenses = total_expenses_cents / 100 + withdrawal_spending
+    total_allocations = total_allocations_cents / 100
+    # Spending funded by a redemption is already covered by prior savings, not current income.
+    balance = settings.total_income - total_expenses - total_allocations + withdrawal_spending
     
     return DashboardData(
         monthly_income=settings.monthly_income,
         extra_income=settings.extra_income,
         total_income=settings.total_income,
         total_expenses=total_expenses,
+        total_allocations=total_allocations,
+        withdrawal_spending=withdrawal_spending,
         balance=balance,
         categories_summary=categories_summary,
         month=target_month,
@@ -651,6 +693,7 @@ async def get_example_data(profile_type: str):
 # Include routers
 from backend.onboarding import create_onboarding_router
 app.include_router(create_onboarding_router(db))
+app.include_router(create_investment_router(db))
 app.include_router(create_customer_router(db))
 app.include_router(auth_router)
 app.include_router(api_router)
@@ -718,6 +761,9 @@ async def shutdown_db_client():
 @app.on_event("startup")
 async def create_recovery_expiry_index():
     try:
+        for name in ('investment_accounts', 'investment_movements', 'investment_snapshots'):
+            await db[name].create_index([('user_id', 1), ('company_id', 1)])
+        await db.transactions.create_index([('user_id', 1), ('company_id', 1), ('investment.account_id', 1)])
         await db.password_reset_tokens.create_index("expires_at", expireAfterSeconds=0)
     except Exception:
         # Link expiry is enforced on every reset even if TTL cleanup is unavailable.

@@ -10,6 +10,7 @@ import Register from './pages/Register';
 import PasswordRecovery from './pages/PasswordRecovery';
 import { AccessProvider } from './contexts/AccessContext';
 import Dashboard from './pages/Dashboard';
+import Investimentos from './pages/Investimentos';
 import Configuracoes from './pages/Configuracoes';
 import Lancamentos from './pages/Lancamentos';
 import Metas from './pages/Metas';
@@ -35,6 +36,7 @@ function AppContent() {
         <Route index element={<MetodoGate><Home /></MetodoGate>} />
         <Route path="guia" element={<Home />} />
         <Route path="dashboard" element={<Dashboard />} />
+        <Route path="investimentos" element={<Investimentos />} />
         <Route path="configuracoes" element={<Configuracoes />} />
         <Route path="lancamentos" element={<Lancamentos />} />
         <Route path="metas" element={<Metas />} />

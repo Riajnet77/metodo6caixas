@@ -1,3 +1,4 @@
+import { years } from '../investmentUtils';
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { TrendingUp, TrendingDown, DollarSign, AlertCircle } from 'lucide-react';
@@ -31,6 +32,8 @@ const [selectedYear, setSelectedYear] = useState(() => {
       setLoading(false);
     }
   };
+
+  if (!loading && !dashboardData) return <p role="alert">Não foi possível carregar o painel. <button onClick={fetchDashboardData} className="underline">Tentar novamente</button></p>;
 
   if (loading || !dashboardData) {
     return (
@@ -109,7 +112,7 @@ const [selectedYear, setSelectedYear] = useState(() => {
           className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-transparent"
           data-testid="year-selector"
         >
-          {[2024, 2025, 2026].map(year => (
+          {years().map(year => (
             <option key={year} value={year}>{year}</option>
           ))}
         </select>
@@ -158,17 +161,22 @@ const [selectedYear, setSelectedYear] = useState(() => {
         </div>
       </div>
 
+      <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 mb-6">
+        <p className="font-semibold">Destinado às caixas de investimento: R$ {(dashboardData.total_allocations || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</p>
+        <p className="text-sm mt-2">Liberdade Financeira e Longo Prazo representam reservas, não despesas. Consulte aplicações, resgates e rendimentos no menu Investimentos.</p>
+        {dashboardData.withdrawal_spending > 0 && <p className="text-sm mt-2">Dos gastos totais, R$ {dashboardData.withdrawal_spending.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} foram pagos com resgates de investimentos. Esses gastos já estão cobertos pelo resgate e não reduzem novamente a renda disponível do mês.</p>}
+      </div>
       {/* Balance Card */}
       <div className={`rounded-xl p-6 shadow-lg mb-8 ${
         dashboardData.balance >= 0 ? 'bg-gradient-to-br from-green-50 to-green-100' : 'bg-gradient-to-br from-red-50 to-red-100'
       }`} data-testid="kpi-balance">
         <div className="flex items-center justify-between">
           <div>
-            <p className="text-gray-600 text-sm font-medium mb-2">Saldo do Mês</p>
+            <p className="text-gray-600 text-sm font-medium mb-2">Renda do mês ainda não destinada</p>
             <p className={`text-4xl font-bold ${
               dashboardData.balance >= 0 ? 'text-green-700' : 'text-red-700'
             }`}>
-              R$ {Math.abs(dashboardData.balance).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+              R$ {dashboardData.balance.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </p>
           </div>
           {dashboardData.balance >= 0 ? 

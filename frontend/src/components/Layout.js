@@ -31,6 +31,7 @@ const Layout = () => {
     { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
     { name: 'Configurações', href: '/configuracoes', icon: Settings },
     { name: 'Lançamentos', href: '/lancamentos', icon: PlusCircle },
+    { name: 'Investimentos', href: '/investimentos', icon: Target },
     { name: 'Metas', href: '/metas', icon: Target },
     { name: 'Meu diagnóstico', href: '/diagnostico', icon: BookOpen },
     { name: 'Ebook de apoio', href: '/ebook', icon: BookOpen },

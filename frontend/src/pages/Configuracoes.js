@@ -1,3 +1,4 @@
+import { years } from '../investmentUtils';
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { Save, RefreshCw, Calendar } from 'lucide-react';
@@ -155,7 +156,7 @@ const Configuracoes = () => {
             className="px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-amber-500 focus:border-transparent"
             data-testid="year-selector"
           >
-            {[2024, 2025, 2026].map(year => (
+            {years().map(year => (
               <option key={year} value={year}>{year}</option>
             ))}
           </select>
